@@ -51,6 +51,8 @@ export default {
     const { leveled, newLevel } = checkLevelUp(user);
 
     await saveUser(sender, user);
+    const { monitorAction } = await import("../../lib/abuseMonitor.mjs");
+    await monitorAction({ kind: "reward", actorId: sender, amount: reward + streakBonus, asset: "daily-coins", eventKey: `daily:${user.lastDaily}` });
 
     const caption =
 `You claimed your daily reward of ${fmt(reward)} coins.
