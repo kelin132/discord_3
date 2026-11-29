@@ -681,8 +681,19 @@ export async function setStaffLevel(id, level) {
 
   const result = await db.collection("users").updateOne(
     { _id: user._id, registered: true },
-    { $set: { staffLevel: level } },
+    { $set: { staffLevel: level, staffRoleRevokedAt: level === 0 ? new Date() : null,
+      ...(level === 0 ? { staffImmunity: false } : {}) } },
   );
+  if (result.matchedCount === 1) {
+    const { invalidatePermissionCache, removeModEntriesForIdentity } = await import("../../lib/permissions.mjs");
+    if (level === 0) removeModEntriesForIdentity(
+      id, user._id, user.jid, user.phoneNumber, user.whatsappNumber,
+      user.whatsappId, user.discordId ? `discord:${user.discordId}` : "",
+      ...(Array.isArray(user.identityAliases) ? user.identityAliases : []),
+    );
+    invalidatePermissionCache();
+    invalidateAccountIdentityCache(db);
+  }
   return result.matchedCount === 1;
 }
 

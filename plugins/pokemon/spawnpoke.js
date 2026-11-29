@@ -1,7 +1,7 @@
 // plugins/pokemon/spawnpoke.js
 // Spawn a random wild Pokémon in the group
 
-import { fetchRandom, getImageMessage } from "../../lib/pokemon/api.mjs";
+import { fetchRandom, getOriginalImageMessage, originalArtworkUrl } from "../../lib/pokemon/api.mjs";
 import { getWild, setWild } from "../../lib/pokemon/wildState.mjs";
 import { getTrainer } from "../../lib/pokemon/players.mjs";
 import { randomWildLevel, getMovesForType } from "../../lib/pokemon/gameLogic.mjs";
@@ -72,7 +72,7 @@ export default {
       attack: Math.max(5, Math.floor(apiData.baseAttack * (1 + level * 0.05))),
       defense: Math.max(5, Math.floor(apiData.baseDefense * (1 + level * 0.05))),
       speed: Math.max(5, Math.floor(apiData.baseSpeed * (1 + level * 0.05))),
-      imageUrl: apiData.imageUrl,
+      imageUrl: apiData.officialArtworkUrl || originalArtworkUrl(apiData.pokedexId),
       moves: getMovesForType(apiData.primaryType, apiData.types, level),
     };
 
@@ -101,13 +101,14 @@ Use \`.catch\` to battle this Pokémon!
 ⏰ It will flee in 30 minutes.`;
 
     if (discord?.message) {
-      const imgMsg = await getImageMessage(apiData);
+      const imgMsg = await getOriginalImageMessage(apiData);
       const image = imgMsg?.image;
-      const imageUrl = image && typeof image === "object" && typeof image.url === "string"
-        ? image.url
-        : apiData.imageUrl;
+      const hasAttachment = Buffer.isBuffer(image);
+      const imageUrl = hasAttachment ? "attachment://pokemon.png"
+        : image && typeof image === "object" && typeof image.url === "string"
+          ? image.url : wildPoke.imageUrl;
       return sock.sendMessage(jid, {
-        ...(image && !imageUrl ? { image, fileName: "pokemon.png" } : {}),
+        ...(hasAttachment ? { image, fileName: "pokemon.png" } : {}),
         mentions: [sender],
         discordEmbed: {
           title: "🌿 Wild Pokémon Appeared",
@@ -130,7 +131,7 @@ Use \`.catch\` to battle this Pokémon!
     }
 
     // Use local sprite file when available (no CDN); falls back to URL, then text-only
-    const imgMsg = await getImageMessage(apiData);
+    const imgMsg = await getOriginalImageMessage(apiData);
     if (imgMsg) {
       try {
         await sock.sendMessage(jid, { ...imgMsg, caption: spawnCaption }, { quoted: msg });
