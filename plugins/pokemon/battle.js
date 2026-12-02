@@ -21,7 +21,10 @@ import { findBattleParticipantId } from "../../lib/pokemon/discordBattleIdentity
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const DELAY = 3000; // 3-second delay between messages
+const DELAY = 0; // Awaited sends preserve order without artificial multi-second pauses.
+import { sendBattleLog, stabNotice, withBattleAction } from "../../lib/pokemon/battleMessages.mjs";
+import { loadPreparedBattleItems } from "../../lib/pokemon/preparedItems.mjs";
+import { BATTLE_ITEM_EFFECTS, applyBattleItem } from "../../lib/pokemon/battleItems.mjs";
 const DISCORD_BATTLE_COLOR = "#A970FF";
 
 function discordButton(customId, label, style, emoji) {
@@ -86,43 +89,8 @@ function createDiscordInteractionSock(interaction) {
 }
 
 async function sendScene(sock, jid, msg, battle, statusText, hitSide, damage, crit, mentions = []) {
-  try {
-    const buf = await generateBattleScene({
-      player: {
-        name: battle.challengerPokemon.displayName || battle.challengerPokemon.name,
-        level: battle.challengerPokemon.level,
-        hp: battle.challengerPokemon.hp,
-        maxHp: battle.challengerPokemon.maxHp,
-        pokedexId: battle.challengerPokemon.pokedexId,
-        // Pass both so the canvas can fall back from back-sprite → front-sprite
-        // (special forms like Necrozma-ultra lack back sprites on the CDN)
-        imageUrl: battle.challengerPokemon.backImageUrl || battle.challengerPokemon.imageUrl,
-        fallbackImageUrl: battle.challengerPokemon.imageUrl,
-        shiny: battle.challengerPokemon.shiny,
-        primaryType: battle.challengerPokemon.primaryType || (battle.challengerPokemon.types || [])[0],
-        trainer: battle.challengerTrainer,
-      },
-      enemy: {
-        name: battle.opponentPokemon.displayName || battle.opponentPokemon.name,
-        level: battle.opponentPokemon.level,
-        hp: battle.opponentPokemon.hp,
-        maxHp: battle.opponentPokemon.maxHp,
-        pokedexId: battle.opponentPokemon.pokedexId,
-        imageUrl: battle.opponentPokemon.imageUrl,
-        imageLocalPath: battle.opponentPokemon.imageLocalPath,
-        shiny: battle.opponentPokemon.shiny,
-        trainer: battle.opponentTrainer,
-      },
-      round: battle.round,
-      arenaId: battle.arenaId || "meadow",
-      hitSide, damage, crit, statusText,
-    });
-    await sock.sendMessage(jid, { image: buf, caption: statusText, mentions }, { quoted: msg });
-    return true;
-  } catch {
-    await sock.sendMessage(jid, { text: statusText, mentions }, { quoted: msg });
-    return false;
-  }
+  await sendBattleLog(sock, jid, statusText, mentions);
+  return true;
 }
 
 /** Show the current battle status and whose turn it is. */
@@ -521,7 +489,48 @@ ${partyList}
 
 // ── Main handler ─────────────────────────────────────────────────────────────
 
-async function runBattle({ sock, msg, sender, args }) {
+async function runBattle(context) {
+  return withBattleAction(context, () => executeBattle(context));
+}
+
+async function resolveBoostCounter(sock, jid, msg, sender, isChallenger) {
+  const battle = getBattle(jid);
+  if (!battle) return;
+  const attacker = battle.opponentPokemon;
+  const defender = isChallenger ? battle.challengerPokemon : battle.opponentPokemon;
+  const moves = attacker.moves || [];
+  if (!moves.length) {
+    updateBattle(jid, { turn: isChallenger ? "challenger" : "opponent" });
+    return sendBattlePrompt(sock, jid, msg, defender, attacker, "wild", sender);
+  }
+  const move = moves[Math.floor(Math.random() * moves.length)];
+  const missed = Math.random() * 100 > Number(move.accuracy || 100);
+  const dodgeReady = !missed && Boolean(defender.dodgeNextHit) && move.power > 0;
+  const dodged = dodgeReady && Math.random() < .5;
+  const base = missed || dodged ? 0 : calcDamage(attacker, defender, move);
+  const crit = base > 0 && Math.random() < .0625;
+  const damage = crit ? Math.floor(base * 1.5) : base;
+  const stun = damage > 0 && move.type === "electric" && Math.random() < .25;
+  const player = { ...defender, hp: Math.max(0, defender.hp - damage),
+    ...(dodgeReady ? { dodgeNextHit: false } : {}),
+    ...(stun && defender.guardSpec ? { guardSpec: false } : {}),
+    ...(stun && !defender.guardSpec ? { stunnedTurns: 1 } : {}) };
+  updateBattle(jid, { ...(isChallenger ? { challengerPokemon: player } : { opponentPokemon: player }),
+    turn: isChallenger ? "challenger" : "opponent" });
+  await sendBattleLog(sock, jid, `Wild *${attacker.displayName || attacker.name}* used *${move.name}* at *${player.displayName || player.name}*${missed ? " — it missed!" : dodged ? " — dodged!" : crit ? " — critical hit!" : ""}`);
+  const stab = damage > 0 && stabNotice(attacker, move);
+  if (stab) await sendBattleLog(sock, jid, stab);
+  if (!missed && !dodged) {
+    const effect = effectivenessText(getTypeEffectiveness(move.type, defender.types || [defender.primaryType].filter(Boolean)));
+    if (effect) await sendBattleLog(sock, jid, effect);
+  }
+  if (stun) await sendBattleLog(sock, jid, defender.guardSpec ? "🛡️ Guard Spec blocked the stun!" : `⚡ ${player.displayName || player.name} was stunned!`);
+  await sendBattleLog(sock, jid, `Wild ${attacker.displayName || attacker.name} dealt a damage of ${damage} to @${sender.split("@")[0]}'s ${player.displayName || player.name}.`, [sender]);
+  if (player.hp <= 0) return handlePlayerFaint(sock, jid, msg, battle, sender, player, attacker, true);
+  return sendBattlePrompt(sock, jid, msg, player, attacker, "wild", sender);
+}
+
+async function executeBattle({ sock, msg, sender, args }) {
     const jid = msg.discordChannelId || msg.key.remoteJid;
     const sub = (args[0] || "").toLowerCase();
 
@@ -538,9 +547,27 @@ async function runBattle({ sock, msg, sender, args }) {
       return sock.sendMessage(jid, { text: "❌ You are not in this battle!" }, { quoted: msg });
     }
 
+    const prepared = await Promise.allSettled([
+      loadPreparedBattleItems(battle.challengerJid, battle.challengerPokemon),
+      loadPreparedBattleItems(battle.opponentJid, battle.opponentPokemon),
+    ]);
+    const ready = {};
+    if (prepared[0].status === "fulfilled") ready.challengerPokemon = prepared[0].value;
+    if (prepared[1].status === "fulfilled") ready.opponentPokemon = prepared[1].value;
+    Object.assign(battle, updateBattle(jid, ready));
+    const failedPreparation = prepared.find(result => result.status === "rejected");
+    if (failedPreparation) throw failedPreparation.reason;
     const myPokemon    = isChallenger ? battle.challengerPokemon : battle.opponentPokemon;
     const enemyPokemon = isChallenger ? battle.opponentPokemon   : battle.challengerPokemon;
 
+    if ((myPokemon.stunnedTurns || 0) > 0 && ["fight", "attack", "item", "items", "pokeball"].includes(sub)) {
+      updateBattle(jid, {
+        ...(isChallenger ? { challengerPokemon: { ...myPokemon, stunnedTurns: myPokemon.stunnedTurns - 1 } }
+          : { opponentPokemon: { ...myPokemon, stunnedTurns: myPokemon.stunnedTurns - 1 } }),
+        ...(battle.type === "pvp" ? { turn: isChallenger ? "opponent" : "challenger" } : {}),
+      });
+      return sendBattleLog(sock, jid, `⚡ ${myPokemon.displayName || myPokemon.name} is stunned and cannot move this turn.`);
+    }
     // ── RUN ──────────────────────────────────────────────────────────────────
     if (sub === "run" || sub === "flee") {
       endBattle(jid);
@@ -588,7 +615,7 @@ async function runBattle({ sock, msg, sender, args }) {
         const healLines = [];
 
         // Battle items
-        const battleKeys = ["xattack","xdefense","xspeed"];
+        const battleKeys = Object.keys(BATTLE_ITEM_EFFECTS);
         const battleLines = battleKeys.filter(k => (inv[k] || 0) > 0).map(k => {
           const item = MART_ITEMS[k];
           return `  ${item?.emoji || "⚔️"} *${item?.name || k}* × ${inv[k]}  — ${item?.desc || ""}\n     ➤ \`.battle item ${k}\``;
@@ -620,6 +647,21 @@ ${hasBalls ? `🎾 *POKÉBALLS* ${battle.type !== "wild" ? "_(wild battles only)
         return sock.sendMessage(jid, {
           text: "🚫 Healing items are disabled during battles. Switch Pokémon or use *.heal* after the battle ends.",
         }, { quoted: msg });
+      }
+      const boost = BATTLE_ITEM_EFFECTS[itemKey];
+      if (boost) {
+        if ((myPokemon.hp || 0) <= 0) return sendBattleLog(sock, jid, "❌ Switch to a healthy Pokémon first.");
+        const result = applyBattleItem(myPokemon, itemKey);
+        if (!result.ok) return sendBattleLog(sock, jid, "❌ This Pokémon has already used that boost in this battle.");
+        if (!await removeItem(sender, itemKey)) return sendBattleLog(sock, jid, `❌ You don't have *${boost.name}*.`);
+        const updated = updateBattle(jid, {
+          ...(isChallenger ? { challengerPokemon: result.pokemon } : { opponentPokemon: result.pokemon }),
+          turn: isChallenger ? "opponent" : "challenger",
+        });
+        await sendBattleLog(sock, jid, `🧰 *${boost.name} used on ${myPokemon.displayName || myPokemon.name}!*\n${boost.description}`);
+        if (battle.type === "wild") return resolveBoostCounter(sock, jid, msg, sender, isChallenger);
+        if (updated) return sendNextPvPPrompt(sock, jid, msg, updated);
+        return;
       }
       // If a ball was specified under .battle item, redirect to pokeball logic
 
@@ -818,7 +860,7 @@ ${hasBalls ? `🎾 *POKÉBALLS* ${battle.type !== "wild" ? "_(wild battles only)
           ...(!msg.discordChannelId ? { mentions: [sender] } : {}),
         }, { quoted: msg });
       }
-      await sleep(1400);
+      await sleep(DELAY);
 
       if (caught) {
         endBattle(jid);
@@ -948,7 +990,7 @@ Reply: \`.battle switch <slot number>\``,
         }, { quoted: msg });
       }
 
-      const newPoke     = aliveParty[slotNum - 1];
+      const newPoke     = await loadPreparedBattleItems(sender, aliveParty[slotNum - 1]);
       const myCurrentId = (myPokemon._id || myPokemon.id)?.toString();
       const newPokeId   = (newPoke._id || newPoke.id)?.toString();
 
@@ -1076,21 +1118,31 @@ ${formatMoveList(moves)}
         }, { quoted: msg });
       }
 
-      const move      = moves[moveIdx];
-      const damage = calcDamage(myPokemon, enemyPokemon, move);
-      const crit = Math.random() < 0.0625;
+      const move = moves[moveIdx];
+      const missed = Math.random() * 100 > Math.min(100, Number(move.accuracy || 100) + Number(myPokemon.accuracyBonus || 0));
+      const dodgeReady = !missed && move.power > 0 && Boolean(enemyPokemon.dodgeNextHit);
+      const dodged = dodgeReady && Math.random() < .5;
+      const damage = missed || dodged ? 0 : calcDamage(myPokemon, enemyPokemon, move);
+      const crit = damage > 0 && (Boolean(myPokemon.criticalNext) || Math.random() < 0.0625);
       let finalDmg = crit ? Math.floor(damage * 1.5) : damage;
+      const stun = finalDmg > 0 && move.type === "electric" && Math.random() < .25;
       let shieldAbsorbed = 0;
       let shieldCharges = Number(enemyPokemon.shieldCharges || 0);
-      if (enemyPokemon.isFusionBoss && shieldCharges > 0) {
+      if (enemyPokemon.isFusionBoss && shieldCharges > 0 && finalDmg > 0) {
         shieldAbsorbed = Math.floor(finalDmg * 0.55);
         finalDmg = Math.max(1, finalDmg - shieldAbsorbed);
         shieldCharges -= 1;
       }
       const newEnemyHp = Math.max(0, (enemyPokemon.hp ?? enemyPokemon.maxHp) - finalDmg);
 
-      const updatedEnemy = { ...enemyPokemon, hp: newEnemyHp, ...(enemyPokemon.isFusionBoss ? { shieldCharges } : {}) };
+      const updatedEnemy = { ...enemyPokemon, hp: newEnemyHp,
+        ...(dodgeReady ? { dodgeNextHit: false } : {}),
+        ...(stun && enemyPokemon.guardSpec ? { guardSpec: false } : {}),
+        ...(stun && !enemyPokemon.guardSpec ? { stunnedTurns: 1 } : {}),
+        ...(enemyPokemon.isFusionBoss ? { shieldCharges } : {}) };
+      const updatedAttacker = { ...myPokemon, accuracyBonus: 0, ...(damage > 0 ? { criticalNext: false } : {}) };
       const newState = {
+        ...(isChallenger ? { challengerPokemon: updatedAttacker } : { opponentPokemon: updatedAttacker }),
         ...(isChallenger ? { opponentPokemon: updatedEnemy } : { challengerPokemon: updatedEnemy }),
         turn: isChallenger ? "opponent" : "challenger",
         round: battle.round + (isChallenger ? 0 : 1),
@@ -1103,12 +1155,15 @@ ${formatMoveList(moves)}
 
       // Step 1 — "@Trainer 's PokeName used MoveName at EnemyName"
       const senderNum  = sender.split("@")[0];
-      const usedText   = `@${senderNum} 's ${myName} used ${move.name} at ${eName}${crit ? " ⚡ Critical hit!" : ""}`;
-      await sock.sendMessage(jid, { text: usedText, mentions: [sender] }, { quoted: msg });
+      const usedText = `@${senderNum}'s *${myName}* used *${move.name}* at *${eName}*${missed ? " — it missed!" : dodged ? " — dodged!" : crit ? " ⚡ Critical hit!" : ""}`;
+      await sendBattleLog(sock, jid, usedText, [sender]);
+      const stab = finalDmg > 0 && stabNotice(myPokemon, move);
+      if (stab) await sendBattleLog(sock, jid, stab);
+      if (stun) await sendBattleLog(sock, jid, enemyPokemon.guardSpec ? "🛡️ Guard Spec blocked the stun!" : `⚡ ${eName} was stunned!`);
 
       // Type effectiveness line
       const eff = effectivenessText(getTypeEffectiveness(move.type, enemyPokemon.types || (enemyPokemon.primaryType ? [enemyPokemon.primaryType] : [])));
-      if (eff) await sock.sendMessage(jid, { text: eff }, { quoted: msg });
+      if (eff && !missed && !dodged) await sendBattleLog(sock, jid, eff);
 
       await sleep(DELAY);
 
@@ -1141,55 +1196,7 @@ ${formatMoveList(moves)}
 
       // Wild counter-attack after player's move
       if (battle.type === "wild" && updated) {
-        const currentBattle = getBattle(jid);
-        if (!currentBattle) return;
-        const wildMoves = currentBattle.opponentPokemon.moves || [];
-        if (wildMoves.length > 0) {
-          const wildMove      = wildMoves[Math.floor(Math.random() * wildMoves.length)];
-          const currMyPokemon = isChallenger ? currentBattle.challengerPokemon : currentBattle.opponentPokemon;
-          const wildDmg       = calcDamage(currentBattle.opponentPokemon, currMyPokemon, wildMove);
-          const wildCrit      = Math.random() < 0.0625;
-          const wildFinalDmg  = wildCrit ? Math.floor(wildDmg * 1.5) : wildDmg;
-          const newPlayerHp   = Math.max(0, currMyPokemon.hp - wildFinalDmg);
-          const updatedPlayer = { ...currMyPokemon, hp: newPlayerHp };
-          const stateAfterWild = updateBattle(jid, isChallenger
-            ? { challengerPokemon: updatedPlayer, turn: "challenger" }
-            : { opponentPokemon:   updatedPlayer, turn: "opponent"   }
-          );
-
-          const wildEnemyName = currentBattle.opponentPokemon.displayName || currentBattle.opponentPokemon.name;
-
-          await sleep(DELAY);
-          // "Wild EnemyName used MoveName at PokeName"
-          await sock.sendMessage(jid, {
-            text: `Wild ${wildEnemyName} used ${wildMove.name} at ${myName}${wildCrit ? " ⚡ Critical hit!" : ""}`,
-          }, { quoted: msg });
-          // Type effectiveness for wild counter
-          const wildEff = effectivenessText(getTypeEffectiveness(wildMove.type, currMyPokemon.types || (currMyPokemon.primaryType ? [currMyPokemon.primaryType] : [])));
-          if (wildEff) await sock.sendMessage(jid, { text: wildEff }, { quoted: msg });
-          await sleep(DELAY);
-
-          // Damage caption: "Wild X dealt a damage of N to @Trainer 's PokeName"
-          const wildDamageCaption = newPlayerHp <= 0
-            ? `Wild ${wildEnemyName} dealt a damage of ${wildFinalDmg} to @${senderNum} 's ${myName}\n💀 *${myName} has fainted!*`
-            : `Wild ${wildEnemyName} dealt a damage of ${wildFinalDmg} to @${senderNum} 's ${myName}`;
-
-          if (newPlayerHp <= 0) {
-            await sendScene(sock, jid, msg, stateAfterWild || updated, wildDamageCaption, "player", wildFinalDmg, wildCrit, [sender]);
-            await handlePlayerFaint(sock, jid, msg, battle, sender, updatedPlayer, updated.opponentPokemon, true);
-          } else if (stateAfterWild) {
-            await sendScene(sock, jid, msg, stateAfterWild, wildDamageCaption, "player", wildFinalDmg, wildCrit, [sender]);
-            await sleep(DELAY);
-            const freshBattle = getBattle(jid);
-            if (freshBattle) {
-              await sendBattlePrompt(sock, jid, msg,
-                isChallenger ? freshBattle.challengerPokemon : freshBattle.opponentPokemon,
-                isChallenger ? freshBattle.opponentPokemon   : freshBattle.challengerPokemon,
-                "wild", sender
-              );
-            }
-          }
-        }
+        return resolveBoostCounter(sock, jid, msg, sender, isChallenger);
       } else if (battle.type === "pvp" && updated) {
         await sleep(DELAY);
         const freshBattle = getBattle(jid);
@@ -1228,7 +1235,7 @@ async function onDiscordInteraction({ interaction }) {
   const userId = String(interaction.user?.id || "");
   const linkedAccount = await resolveDiscordAccount(userId).catch(() => null);
   const candidate = linkedAccount || discordAccountKey(userId);
-  const resolvedUser = await findUserByIdentity(candidate);
+  const resolvedUser = await findUserByIdentity(candidate, { projection: { _id: 1 } });
   const jid = interaction.channelId;
   const battle = getBattle(jid);
 

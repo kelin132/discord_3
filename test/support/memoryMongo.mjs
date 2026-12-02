@@ -13,7 +13,10 @@ function condition(actual, expected) {
   if (expected instanceof RegExp) return typeof actual === "string" && expected.test(actual);
   if (!expected || typeof expected !== "object" || Array.isArray(expected) || expected instanceof Date || expected instanceof ObjectId) return equal(actual, expected);
   return Object.entries(expected).every(([op, value]) => {
+    if (op === "$options") return true;
+    if (op === "$regex") return typeof actual === "string" && new RegExp(value, expected.$options || "").test(actual);
     if (op === "$in") return (Array.isArray(actual) ? actual : [actual]).some(item => value.some(candidate => equal(item, candidate)));
+    if (op === "$nin") return !(Array.isArray(actual) ? actual : [actual]).some(item => value.some(candidate => equal(item, candidate)));
     if (op === "$ne") return !equal(actual, value);
     if (op === "$gte") return actual >= value;
     if (op === "$gt") return actual > value;
@@ -27,7 +30,9 @@ function condition(actual, expected) {
 }
 function matches(doc, query) {
   return Object.entries(query).every(([key, value]) =>
-    key === "$or" ? value.some(clause => matches(doc, clause)) : condition(at(doc, key), value));
+    key === "$or" ? value.some(clause => matches(doc, clause))
+      : key === "$and" ? value.every(clause => matches(doc, clause))
+      : condition(at(doc, key), value));
 }
 function expression(value, doc) {
   if (typeof value === "string" && value.startsWith("$")) return at(doc, value.slice(1));
@@ -57,7 +62,11 @@ function apply(doc, update, inserted = false) {
     if (!old.some(item => equal(item, value))) set(doc, key, [...old, value]);
   }
   for (const [key, value] of Object.entries(update.$pull || {})) set(doc, key, (at(doc, key) || []).filter(item => !condition(item, value)));
-  for (const key of Object.keys(update.$unset || {})) delete doc[key];
+  for (const key of Object.keys(update.$unset || {})) {
+    const parts = key.split(".");
+    const target = parts.slice(0, -1).reduce((value, part) => value?.[part], doc);
+    if (target) delete target[parts.at(-1)];
+  }
 }
 
 export function createMemoryDb(initial) {
@@ -97,7 +106,7 @@ export function createMemoryDb(initial) {
           return { modifiedCount: selected.length };
         },
         async findOneAndUpdate(query, update, options = {}) {
-          const before = await this.findOne(query);
+          const before = clone(rows.find(item => matches(item, query)));
           await this.updateOne(query, update, options);
           return options.returnDocument === "after"
             ? (before ? this.findOne({ _id: before._id }) : this.findOne(query))

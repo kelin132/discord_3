@@ -4,7 +4,7 @@
  * autospawn is enabled via .pokespawn on/off
  */
 
-import { fetchRandom, getImageMessage } from "../../lib/pokemon/api.mjs";
+import { fetchRandom, getOriginalImageMessage } from "../../lib/pokemon/api.mjs";
 import { getWild, setWild }          from "../../lib/pokemon/wildState.mjs";
 import { randomWildLevel, getMovesForType } from "../../lib/pokemon/gameLogic.mjs";
 import { getDb }                     from "../../lib/mongo.mjs";
@@ -79,7 +79,7 @@ Use *${getPrefix()}catch* to battle this Pokémon!
 
     // Try with image; if URL is missing or CDN fails, send text-only so the spawn isn't lost
     // Use local sprite file when available (no CDN); falls back to URL, then text-only
-    const imgMsg = await getImageMessage(apiData);
+    const imgMsg = await getOriginalImageMessage(apiData);
     let sent = false;
     if (imgMsg) {
       try {

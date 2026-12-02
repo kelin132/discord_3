@@ -1,4 +1,4 @@
-import { getUser, requireRegistration } from "./database.js";
+import { getWalletUser, requireRegistration } from "./database.js";
 import { formatAccountBalance } from "./balanceFormat.js";
 import { bankLimitForUser, formatRyu } from "./currency.js";
 
@@ -11,9 +11,8 @@ export default {
   cooldown: 6,
 
   async run({ sock, msg, sender, discord }) {
-    if (!await requireRegistration(sock, msg, sender)) return;
-
-    const user = await getUser(sender);
+    const user = await getWalletUser(sender);
+    if (!await requireRegistration(sock, msg, sender, user)) return;
     const jid  = msg.key.remoteJid;
     const text = formatAccountBalance({
       wallet: user.money,
